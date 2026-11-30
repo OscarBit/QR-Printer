@@ -14,7 +14,8 @@ A test-driven Windows batch printing pipeline for **NIIMBOT D110** thermal label
 - **2-in-1 Cable/Flag Mode (`--two-up`):** Prints two distinct CSV rows per physical `T12.5*74+35-60WHITE` label (`Block A + 4 px Fold Ticks + Block B`), leaving Block B cleanly blank for an odd trailing row.
 - **Pre-Flight RFID Check (`--check-paper`):** Queries `NiimPrintX`'s `PrinterClient.get_rfid()` to verify the physical roll loaded in the D110 (capacity — allowing NIIMBOT's standard up to +25% RFID overage buffer, e.g., `72` on a 60-label `T12.5*74+35-60WHITE` roll — and remaining labels) before printing.
 - **Idempotent Audit Log & Safe Resume:** Logs every printed QR ID individually to `data/print_audit_log.csv` with `physical_label_index` and `slot` (`A`/`B`) so interrupted batches resume cleanly after roll swaps with zero duplicate prints.
-- **Hardened BLE Dispatch:** Wraps `NiimPrintX.cli` with `-vv`, `NO_COLOR=1`, and `PYTHONWARNINGS=ignore::FutureWarning`, combines `stdout` + `stderr` on error so warnings never mask real BLE failures, and requires an explicit `"Print job completed"` confirmation alongside exit code `0` so silent BLE failures never record `"OK"`.
+- **Resilient Persistent BLE Session & Auto-Reconnect:** `D110Session` reuses a single BLE connection across the batch, handles short `< 4`-byte `GET_PRINT_STATUS` packets without crashing, automatically reconnects with exponential backoff (`--max-retries`, `--retry-delay`) on transient BLE errors, and checks `heartbeat()` / `get_rfid()` to halt immediately with `[REFILL NEEDED]` when paper runs out or the cover is open.
+- **Hardened CLI Fallback (`send_to_d110`):** Wraps `NiimPrintX.cli` with `-vv`, `NO_COLOR=1`, and `PYTHONWARNINGS=ignore::FutureWarning`, combines `stdout` + `stderr` on error, and requires `"Print job completed"` alongside exit code `0`.
 
 ---
 
@@ -153,7 +154,7 @@ timestamp,id,qr_payload,status,detail,physical_label_index,slot
 ## Common Commands (Windows PowerShell)
 
 ```powershell
-# Run full unit test suite (23 tests, no Bluetooth hardware required)
+# Run full unit test suite (26 tests, no Bluetooth hardware required)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # List configured paper profiles (marks active config)
