@@ -1,0 +1,17 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Private batch data, audit logs, and runtime logs
+data/
+*.log
+
+# Generated label previews
+output_preview/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

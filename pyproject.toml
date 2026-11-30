@@ -1,0 +1,25 @@
+[project]
+name = "niimbot-d110-microqr"
+version = "0.1.0"
+description = "Test-driven Windows batch printing pipeline for NIIMBOT D110 using ISO/IEC 18004 Micro QR codes, 2-in-1 cable/flag layouts, RFID verification, and idempotent CSV audit logging."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "segno>=1.6.0",
+    "pillow>=10.0.0",
+    "click>=8.1.0",
+    "bleak==0.22.3",
+    "loguru>=0.7.0",
+    "rich>=13.0.0",
+    "appdirs>=1.4.4",
+    "devtools>=0.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "zxing-cpp>=2.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
