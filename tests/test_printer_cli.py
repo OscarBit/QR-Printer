@@ -195,6 +195,129 @@ def test_verify_loaded_paper_rfid_matching_and_mismatch(monkeypatch):
 
     ok, msg = verify_loaded_paper(None, flag_profile)
     assert ok is False
+
+
+def test_resilient_get_print_status_handles_short_packet():
+    import asyncio
+    from types import SimpleNamespace
+    from src.printer_cli import _parse_print_status_packet
+
+    # Short (<4 byte) or None packet must not raise struct.error
+    assert _parse_print_status_packet(None) is None
+    assert _parse_print_status_packet(SimpleNamespace(data=b"\x01\x02")) is None
+    assert _parse_print_status_packet(SimpleNamespace(data=b"\x00\x01\x64\x00")) == {
+        "page": 1,
+        "progress1": 100,
+        "progress2": 0,
+    }
+
+
+def test_d110_session_auto_reconnects_on_transient_error(monkeypatch, tmp_path: Path):
+    from src.printer_cli import D110Session
+
+    png_path = tmp_path / "label.png"
+    Image.new("1", (96, 592), 1).save(png_path)
+
+    events: list[str] = []
+
+    class FakePrinter:
+        def __init__(self):
+            self.calls = 0
+
+        async def connect(self):
+            events.append("connect")
+            return True
+
+        async def disconnect(self):
+            events.append("disconnect")
+
+        async def print_image(self, image, density=3, quantity=1, vertical_offset=0, horizontal_offset=0):
+            self.calls += 1
+            events.append(f"print_{self.calls}")
+            if self.calls < 3:
+                raise RuntimeError("unpack requires a buffer of 4 bytes")
+
+        async def heartbeat(self):
+            return {"closing_state": 0, "power_level": 3, "paper_state": 0, "rfid_read_state": 0}
+
+        async def get_rfid(self):
+            return {"used_len": 10, "total_len": 60}
+
+    fake_printer = FakePrinter()
+
+    async def fake_find_device(model):
+        events.append("find_device")
+        return type("Dev", (), {"name": "D110-TEST", "address": "AA:BB:CC"})()
+
+    sleep_calls = []
+
+    async def fake_sleep(sec):
+        sleep_calls.append(sec)
+
+    monkeypatch.setattr("src.printer_cli._find_d110_device", fake_find_device)
+    monkeypatch.setattr("src.printer_cli._create_printer_client", lambda dev: fake_printer)
+    monkeypatch.setattr("src.printer_cli.asyncio.sleep", fake_sleep)
+
+    session = D110Session(max_retries=3, retry_delay=1.0)
+    try:
+        ok, refill, detail = session.print_png(png_path, density=3)
+    finally:
+        session.close()
+
+    assert ok is True
+    assert refill is False
+    assert detail == "OK"
+    assert fake_printer.calls == 3
+    assert sleep_calls == [1.0, 2.0]
+
+
+def test_d110_session_halts_immediately_when_refill_needed(monkeypatch, tmp_path: Path):
+    from src.printer_cli import D110Session
+
+    png_path = tmp_path / "label.png"
+    Image.new("1", (96, 592), 1).save(png_path)
+
+    class FakePrinter:
+        def __init__(self):
+            self.calls = 0
+
+        async def connect(self):
+            return True
+
+        async def disconnect(self):
+            pass
+
+        async def print_image(self, image, density=3, quantity=1, vertical_offset=0, horizontal_offset=0):
+            self.calls += 1
+            raise RuntimeError("Print failed")
+
+        async def heartbeat(self):
+            return {"closing_state": 0, "power_level": 3, "paper_state": 1, "rfid_read_state": 0}
+
+        async def get_rfid(self):
+            return {"used_len": 60, "total_len": 72}
+
+    fake_printer = FakePrinter()
+    monkeypatch.setattr(
+        "src.printer_cli._find_d110_device",
+        lambda model: _async_val(type("Dev", (), {"name": "D110-TEST", "address": "AA:BB:CC"})()),
+    )
+    monkeypatch.setattr("src.printer_cli._create_printer_client", lambda dev: fake_printer)
+
+    session = D110Session(max_retries=5, retry_delay=1.0)
+    try:
+        ok, refill, detail = session.print_png(png_path, density=3)
+    finally:
+        session.close()
+
+    assert ok is False
+    assert refill is True
+    assert "Out of paper" in detail
+    assert fake_printer.calls == 1
+
+
+async def _async_val(val):
+    return val
     assert "No RFID roll detected" in msg
 
     # Verify CLI --check-paper exits cleanly on match and exits(1) on mismatch

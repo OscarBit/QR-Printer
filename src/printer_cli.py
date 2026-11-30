@@ -2,10 +2,13 @@ import argparse
 import asyncio
 import csv
 import os
+import struct
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
+from PIL import Image
 from src.renderer import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_PAPER_SKU,
@@ -145,6 +148,169 @@ def send_to_d110(png_path: Path, density: int) -> tuple[bool, str]:
     return False, combined
 
 
+_DEFAULT_SEND_TO_D110 = send_to_d110
+
+
+def _parse_print_status_packet(packet) -> dict[str, int] | None:
+    """Safely parse NiimPrintX GET_PRINT_STATUS response; return None on short/missing packets."""
+    data = getattr(packet, "data", None)
+    if not data or len(data) < 4:
+        return None
+    page, progress1, progress2 = struct.unpack(">HBB", data[:4])
+    return {"page": page, "progress1": progress1, "progress2": progress2}
+
+
+async def _find_d110_device(model: str = "d110"):
+    from NiimPrintX.nimmy.bluetooth import find_device
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return await find_device(model)
+
+
+def _create_printer_client(device):
+    from NiimPrintX.nimmy.printer import PrinterClient, RequestCodeEnum
+
+    class _ResilientPrinterClient(PrinterClient):
+        async def get_print_status(self):
+            packet = await self.send_command(RequestCodeEnum.GET_PRINT_STATUS, b"\x01")
+            parsed = _parse_print_status_packet(packet)
+            if parsed is None:
+                # Return page=0 so print_image() continues polling instead of raising struct.error
+                return {"page": 0, "progress1": 0, "progress2": 0}
+            return parsed
+
+        async def print_image(
+            self,
+            image: Image.Image,
+            density: int = 3,
+            quantity: int = 1,
+            vertical_offset: int = 0,
+            horizontal_offset: int = 0,
+        ):
+            try:
+                await asyncio.wait_for(
+                    super().print_image(
+                        image,
+                        density=density,
+                        quantity=quantity,
+                        vertical_offset=vertical_offset,
+                        horizontal_offset=horizontal_offset,
+                    ),
+                    timeout=35.0,
+                )
+            except Exception:
+                try:
+                    await self.end_print()
+                except Exception:
+                    pass
+                raise
+
+    return _ResilientPrinterClient(device)
+
+
+class D110Session:
+    """Persistent BLE print session with auto-reconnect and RFID/heartbeat refill detection."""
+
+    def __init__(self, model: str = "d110", max_retries: int = 5, retry_delay: float = 2.0):
+        self.model = model
+        self.max_retries = max(0, max_retries)
+        self.retry_delay = max(0.0, retry_delay)
+        self._loop = asyncio.new_event_loop()
+        self._device = None
+        self._printer = None
+
+    def close(self) -> None:
+        if self._printer is not None:
+            try:
+                self._loop.run_until_complete(self._disconnect_async())
+            except Exception:
+                pass
+        if not self._loop.is_closed():
+            self._loop.close()
+
+    async def _connect_async(self, force_rescan: bool = False) -> None:
+        if force_rescan or self._device is None:
+            self._device = await _find_d110_device(self.model)
+        self._printer = _create_printer_client(self._device)
+        connected = await self._printer.connect()
+        if not connected:
+            raise RuntimeError(f"Failed to connect to {getattr(self._device, 'name', self.model)}")
+
+    async def _disconnect_async(self) -> None:
+        if self._printer is not None:
+            try:
+                await self._printer.disconnect()
+            except Exception:
+                pass
+            self._printer = None
+
+    async def _diagnose_refill_needed(self) -> tuple[bool, str]:
+        if self._printer is None:
+            return False, ""
+        try:
+            hb = await self._printer.heartbeat()
+            if isinstance(hb, dict):
+                paper_state = hb.get("paper_state")
+                closing_state = hb.get("closing_state")
+                if paper_state is not None and paper_state != 0:
+                    return True, f"Out of paper (paper_state={paper_state})."
+                if closing_state is not None and closing_state != 0:
+                    return True, f"Printer cover open (closing_state={closing_state})."
+        except Exception:
+            pass
+        try:
+            rfid = await self._printer.get_rfid()
+            if rfid is None:
+                return True, "No RFID roll detected in D110."
+            total_len = int(rfid.get("total_len") or 0)
+            used_len = int(rfid.get("used_len") or 0)
+            if total_len > 0 and (total_len - used_len) <= 0:
+                return True, f"RFID roll exhausted ({used_len}/{total_len})."
+        except Exception:
+            pass
+        return False, ""
+
+    async def _print_png_async(self, png_path: Path, density: int) -> tuple[bool, bool, str]:
+        clamped_density = min(max(density, 1), 3)
+        with Image.open(png_path) as raw:
+            img = raw.copy()
+
+        last_error = "Unknown BLE error"
+        for attempt in range(1, self.max_retries + 2):
+            try:
+                if self._printer is None:
+                    await self._connect_async(force_rescan=(attempt > 2))
+                await self._printer.print_image(
+                    img,
+                    density=clamped_density,
+                    quantity=1,
+                    vertical_offset=0,
+                    horizontal_offset=0,
+                )
+                return True, False, "OK"
+            except Exception as exc:
+                last_error = str(exc) or exc.__class__.__name__
+                refill_needed, refill_reason = await self._diagnose_refill_needed()
+                if refill_needed:
+                    return False, True, refill_reason
+
+                await self._disconnect_async()
+                if attempt <= self.max_retries:
+                    delay = min(self.retry_delay * (2 ** (attempt - 1)), 15.0)
+                    print(
+                        f"[RETRY {attempt}/{self.max_retries}] BLE/status error ({last_error}); "
+                        f"reconnecting in {delay:.1f}s..."
+                    )
+                    await asyncio.sleep(delay)
+                    if attempt >= 2:
+                        self._device = None
+        return False, False, last_error
+
+    def print_png(self, png_path: Path, density: int) -> tuple[bool, bool, str]:
+        return self._loop.run_until_complete(self._print_png_async(png_path, density))
+
+
 def _load_pending_rows(input_csv: Path, completed: set[str]) -> list[tuple[str, str, str]]:
     """Read CSV rows, skipping any IDs already recorded as OK in the audit log."""
     pending: list[tuple[str, str, str]] = []
@@ -161,6 +327,17 @@ def _load_pending_rows(input_csv: Path, completed: set[str]) -> list[tuple[str, 
     return pending
 
 
+def _dispatch_label(
+    png_path: Path,
+    density: int,
+    active_session: D110Session | None,
+) -> tuple[bool, bool, str]:
+    if active_session is not None:
+        return active_session.print_png(png_path, density)
+    ok, detail = send_to_d110(png_path, density)
+    return ok, False, detail
+
+
 def run_batch(
     input_csv: Path,
     audit_log: Path,
@@ -170,6 +347,9 @@ def run_batch(
     dry_run: bool,
     limit: int | None,
     two_up: bool = False,
+    max_retries: int = 5,
+    retry_delay: float = 2.0,
+    session: D110Session | None = None,
 ) -> None:
     if two_up and spec.effective_layout != "flag_dual":
         raise ValueError(
@@ -189,6 +369,12 @@ def run_batch(
     log_writer = csv.writer(log_file) if log_file else None
     if write_header and log_writer:
         log_writer.writerow(AUDIT_LOG_HEADERS)
+
+    owned_session: D110Session | None = None
+    active_session: D110Session | None = session
+    if not dry_run and active_session is None and send_to_d110 is _DEFAULT_SEND_TO_D110:
+        owned_session = D110Session(max_retries=max_retries, retry_delay=retry_delay)
+        active_session = owned_session
 
     processed = 0
     try:
@@ -219,7 +405,7 @@ def run_batch(
                     phys_idx += 1
                     continue
 
-                ok, detail = send_to_d110(out_png, density)
+                ok, refill_needed, detail = _dispatch_label(out_png, density, active_session)
                 ts = time.strftime("%Y-%m-%d %H:%M:%S")
                 status = "OK" if ok else "ERROR"
                 err_cell = "" if ok else detail
@@ -235,6 +421,9 @@ def run_batch(
                     processed += 1
                     phys_idx += 1
                     time.sleep(0.4)
+                elif refill_needed:
+                    print(f"[REFILL NEEDED][2-UP] Label #{phys_idx} (id={id_a}): {detail} Swap roll and re-run to resume.")
+                    break
                 else:
                     print(f"[HALTED][2-UP] Label #{phys_idx} (id={id_a}) failed: {detail}")
                     break
@@ -252,7 +441,7 @@ def run_batch(
                     phys_idx += 1
                     continue
 
-                ok, detail = send_to_d110(out_png, density)
+                ok, refill_needed, detail = _dispatch_label(out_png, density, active_session)
                 ts = time.strftime("%Y-%m-%d %H:%M:%S")
                 if ok:
                     log_writer.writerow([ts, item_id, payload, "OK", "", phys_idx, "A"])
@@ -261,12 +450,19 @@ def run_batch(
                     processed += 1
                     phys_idx += 1
                     time.sleep(0.4)
+                elif refill_needed:
+                    log_writer.writerow([ts, item_id, payload, "ERROR", detail, phys_idx, "A"])
+                    log_file.flush()
+                    print(f"[REFILL NEEDED] id={item_id}: {detail} Swap roll and re-run to resume.")
+                    break
                 else:
                     log_writer.writerow([ts, item_id, payload, "ERROR", detail, phys_idx, "A"])
                     log_file.flush()
                     print(f"[HALTED] id={item_id} failed: {detail}")
                     break
     finally:
+        if owned_session is not None:
+            owned_session.close()
         if log_file:
             log_file.close()
 
@@ -312,6 +508,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--density", type=int, default=3, choices=[1, 2, 3, 4, 5])
     parser.add_argument("--dry-run", action="store_true", help="Render PNGs only without BLE print")
     parser.add_argument("--limit", type=int, default=None, help="Max physical labels to process in this run")
+    parser.add_argument("--max-retries", type=int, default=5, help="Max BLE reconnect retries per label (default: 5)")
+    parser.add_argument("--retry-delay", type=float, default=2.0, help="Initial retry backoff in seconds (default: 2.0)")
     args = parser.parse_args(argv)
 
     if args.list_papers:
@@ -351,6 +549,8 @@ def main(argv: list[str] | None = None) -> None:
         dry_run=args.dry_run,
         limit=args.limit,
         two_up=args.two_up,
+        max_retries=args.max_retries,
+        retry_delay=args.retry_delay,
     )
 
 
